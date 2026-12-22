@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "harbor-exedev"
+version = "0.2.0"
+description = "exe.dev VM environment provider for Harbor"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+dependencies = ["harbor>=0.28.0,<0.32", "exedev>=0.7.0,<0.8"]
+
+[project.urls]
+Repository = "https://github.com/spacedock-dev/harbor-exedev"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+pythonpath = ["src", "tests"]
