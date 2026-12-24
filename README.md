@@ -22,13 +22,12 @@ Trial environment configuration:
 - `kwargs.destination_pool` selects an exe.dev pool. `kwargs.readiness_timeout_sec` (default 180) limits the wait for the new VM.
 - Harbor's CPU, memory and disk requests go to exe.dev. Memory and disk are rounded up to whole GB.
 - `kwargs.egress` is `"integrations"` (no internet) or `"all"`. Without it, a new VM gets exe.dev's default (`all`) and a copy keeps its source's policy. Linux only. No Docker Compose and no host mounts. Tasks that need `no-network` or an allowlist are refused, because the provider cannot enforce them.
-- Files are copied with `rsync` over SSH, as root on the VM. The VM needs `rsync`. Your SSH configuration needs exe.dev's host key and a key that can reach the new VMs:
+- Files are copied with `rsync` over SSH, as root on the VM. The VM needs `rsync`. SSH must know the host key of `exe.dev`, which you accept when you run `ssh exe.dev` once, and needs a key that can reach the new VMs. If that is not your default key, set it in `~/.ssh/config`:
 
   ```
   Host *.exe.xyz
     IdentityFile ~/.ssh/id_harbor
     IdentitiesOnly yes
-    HostKeyAlias exe.dev
   ```
 
 - The agent can control its VM. Keep `rsync` up to date on the Harbor computer, and do not forward your SSH agent to these VMs. Use a key and a token that can reach only these VMs.

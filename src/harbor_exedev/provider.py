@@ -183,7 +183,8 @@ class ExeDevEnvironment(BaseEnvironment):
 
     async def _rsync(self, *args, before=""):
         """rsync as root on the VM: Harbor writes to /solution, /tests and /logs."""
-        argv = ["rsync", "-avzP", "--timeout=60", "-e", "ssh -oBatchMode=yes", f"--rsync-path={before}sudo -n rsync", *args]
+        ssh = "ssh -oBatchMode=yes -oHostKeyAlias=exe.dev"  # All VMs show the host key of exe.dev.
+        argv = ["rsync", "-avzP", "--timeout=60", "-e", ssh, f"--rsync-path={before}sudo -n rsync", *args]
         for tries_left in reversed(range(_COPY_TRIES)):
             code, stderr = await self._run(argv)
             if code == 0:
