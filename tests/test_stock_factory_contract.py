@@ -6,7 +6,7 @@ from harbor.models.trial.config import EnvironmentConfig as TrialEnvironment
 from harbor.models.trial.paths import TrialPaths
 
 PLUGIN = "harbor_exedev:ExeDevEnvironment"
-IMAGE = "registry.example/author@sha256:" + "1" * 64
+IMAGE = "registry.example/task@sha256:" + "1" * 64
 
 
 @pytest.mark.parametrize("options", [{}, {"source_vm": "example-template", "destination_pool": "p2"}])

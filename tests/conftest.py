@@ -1,8 +1,10 @@
 """A local stand-in for the exedev SDK: commands run on this computer, not on a VM."""
 import asyncio
+import base64
 import inspect
 import os
 import subprocess
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -11,7 +13,7 @@ import pytest
 from harbor.models.task.config import EnvironmentConfig
 from harbor.models.trial.paths import TrialPaths
 
-from harbor_exedev import ExeDevEnvironment
+from harbor_exedev import ExeDevEnvironment, provider
 
 IMAGE = "registry.example/owner/task@sha256:" + "1" * 64
 
@@ -32,6 +34,14 @@ exec sh -c "$*"
 
 
 @pytest.fixture(autouse=True)
+def short_retries(monkeypatch):
+    monkeypatch.setattr(provider, "_TRIES", 20)
+    monkeypatch.setattr(provider, "_COPY_TRIES", 4)
+    monkeypatch.setattr(provider, "_KILL_SEC", 10)
+    monkeypatch.setattr(provider, "_RETRY_SEC", 0.3)
+
+
+@pytest.fixture(autouse=True)
 def fake_tools(tmp_path_factory, monkeypatch):
     bin_dir = tmp_path_factory.mktemp("bin")
     for name, text in {"sudo": SUDO, "ssh": SSH}.items():
@@ -41,9 +51,31 @@ def fake_tools(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
 
 
+class FakeProcess:
+    """A command that runs on its own, with its output in files, as the SDK's spawn() does it."""
+    def __init__(self, line, fail_command):
+        self.out, self.err = tempfile.TemporaryFile(), tempfile.TemporaryFile()
+        text = base64.b64decode(line.split("echo ")[1].split(" |")[0]).decode()
+        if fail_command and fail_command in text:
+            line = "echo denied by test >&2; exit 1"
+        self.proc = subprocess.Popen(["bash", "-c", line], stdin=subprocess.DEVNULL, stdout=self.out, stderr=self.err,
+                                     start_new_session=True)
+        self.pid = self.proc.pid
+
+    async def poll(self):
+        return self.proc.poll()
+
+    async def wait(self, *, max_output=None):
+        while self.proc.poll() is None:
+            await asyncio.sleep(0.02)
+        self.out.seek(0), self.err.seek(0)
+        return exedev.CommandResult(self.proc.returncode, self.out.read(), self.err.read())
+
+
 class FakeVM:
     def __init__(self, cloud, name, status="running", **create):
         self.cloud, self.name, self.status, self.create = cloud, name, status, create
+        self.processes = {}
         self.created_at = datetime(2026, 12, 22, tzinfo=timezone.utc)
         self.ssh_dest, self.tags, self.egress = f"{name}.exe.xyz", (), create.get("egress")
 
@@ -74,6 +106,16 @@ class FakeVM:
                                  pump(proc.stderr, "stderr", on_stderr_bytes))
             code = await proc.wait()
         return exedev.CommandResult(code, bytes(chunks["stdout"]), bytes(chunks["stderr"]), capture)
+
+    async def spawn(self, line, *, name):
+        self.cloud.runs.append(line)
+        self.processes[name] = process = FakeProcess(line, self.cloud.fail_command)
+        return process
+
+    async def process(self, name):
+        if name not in self.processes:
+            raise ProcessLookupError(name)
+        return self.processes[name]
 
     async def copy(self, name, **create):
         self.cloud.calls.append(("cp", self.name, name, create))

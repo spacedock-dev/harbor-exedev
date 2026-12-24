@@ -33,8 +33,9 @@ Trial environment configuration:
 
 - The agent can control its VM. Keep `rsync` up to date on the Harbor computer, and do not forward your SSH agent to these VMs. Use a key and a token that can reach only these VMs.
 - If setup fails after the VM is created, the provider deletes the VM and raises the original error. `stop(delete=True)` deletes the VM. The provider deletes only the VM that it created.
-- Commands run in Bash, as the task's user through `sudo` when Harbor gives one. Closing a request does not stop its command on exe.dev. So each command runs in its own session, and when `exec` fails (timeout, cancellation, lost connection) the provider kills that session's process group with one more request, as root, and then raises the original error. After a normal exit nothing is killed, so a command can leave a service running in the background.
-- Limits: a process that starts its own session (for example with `setsid`) escapes that kill. If the Harbor process is killed hard, the command runs on until the VM is deleted.
+- Commands run in Bash, through `sudo` when Harbor names a user. A lost connection does not stop a command: the provider connects again and returns the output and exit status at the end. There is no live output.
+- After a timeout, a cancellation or about 10 minutes without a connection, the provider kills the command's process group as root. After a normal exit nothing is killed, so a command can leave a service running.
+- A process that starts its own session (for example with `setsid`) escapes that kill. If the kill cannot reach the VM, the command runs until the VM is deleted.
 - A download skips sockets, devices and links that point out of the directory.
 - The trial directory gets `exe-dev-<vm>-*/creation.json` and `deleted.json`.
 

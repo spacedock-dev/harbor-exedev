@@ -1,7 +1,8 @@
 """One exe.dev VM for each Harbor environment, through the exedev SDK."""
 
 import asyncio
-import codecs
+import base64
+import contextlib
 import json
 import math
 import secrets
@@ -26,23 +27,10 @@ class Options(EnvironmentOptions):
         default=None, description="exe.dev egress policy. None: exe.dev's default for new VMs, the source's for copies.")
 
 
-# Closing a request does not stop its command on exe.dev. So each command runs in its own session and
-# writes its process group ID to a file; on an error the provider kills that group with a second request.
-# The kill waits up to 5 s for the file, in case the error came before the command started.
-_KILL = """\
-i=0
-while [ ! -s "$1" ] && [ $i -lt 20 ]; do sleep 0.25; i=$((i + 1)); done
-if [ -s "$1" ]; then kill -KILL "-$(cat "$1")"; fi
-rm -f "$1"
-"""
-
-
-def _stream(callback, name):
-    """Give Harbor's output callback text, decoded across chunk borders."""
-    if callback is None:
-        return None
-    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-    return lambda data: callback(decoder.decode(data), name)
+_TRIES, _RETRY_SEC = 120, 5  # Try for about 10 minutes while the connection is refused.
+_COPY_TRIES = 12  # About a minute. A wrong key also fails like a lost connection.
+_KILL_SEC = 60  # Keep trying this long to stop a command.
+_PROCESSES = "${XDG_STATE_HOME:-$HOME/.local/state}/exedev/processes"  # Where the SDK keeps the records of spawn().
 
 
 class ExeDevEnvironment(BaseEnvironment):
@@ -115,7 +103,11 @@ class ExeDevEnvironment(BaseEnvironment):
             raise
 
     async def _delete(self):
-        await self._vm.delete()
+        async def delete():
+            with contextlib.suppress(exedev.NotFoundError):  # An earlier try deleted it, but its answer was lost.
+                await self._vm.delete()
+
+        await self._retry(delete)
         self._record("deleted", {"name": self._vm.name})
         self._vm = None
 
@@ -130,41 +122,76 @@ class ExeDevEnvironment(BaseEnvironment):
         if result.return_code != 0:
             raise RuntimeError(f"exe.dev: could not {what} (exit {result.return_code}): {result.stderr[-4000:]}")
 
-    def _command_line(self, command, cwd, env, user, group_file):
+    async def _retry(self, request):
+        """Send request(), which must be safe to repeat, again after a lost connection or a server error."""
+        for tries_left in reversed(range(_TRIES)):
+            try:
+                return await request()
+            except exedev.ExeError as error:
+                lost = isinstance(error, (exedev.CommandInterruptedError, exedev.NetworkError, exedev.ProtocolError))
+                if not tries_left or not (lost or isinstance(error, exedev.APIError) and error.status >= 500):
+                    raise
+                self.logger.warning(f"exe.dev: trying again after: {error}")
+            await asyncio.sleep(_RETRY_SEC)
+
+    def _command_line(self, name, command, cwd, env, user):
         if cwd := cwd or self.task_env_config.workdir:
             command = f"cd -- {shlex.quote(cwd)} || exit; {command}"
         argv = ["env", "--", *(f"{k}={v}" for k, v in (self._merge_env(env) or {}).items()), "bash", "-c", command]
         if (who := self._resolve_user(user)) is not None:
             argv = ["sudo", "-n", "-H", "-u", f"#{who}" if str(who).isdecimal() else str(who), "--", *argv]
-        # The new session's leader is sh, so $$ is the group ID. The file goes away after a normal exit,
-        # so nothing is killed then: a command can leave a service running on purpose.
-        return (f"setsid -w sh -c 'echo $$ > \"$0\"; exec \"$@\"' {group_file} {shlex.join(argv)}; "
-                f"c=$?; rm -f {group_file}; exit $c")
+        # The SDK saves the command line, with the values of env, in a file: remove it. In base64, a command that kills
+        # processes by name does not match the SDK's process that waits for this one.
+        line = base64.b64encode(shlex.join(argv).encode()).decode()
+        return f'rm -f "{_PROCESSES}/{name}/command"; eval "$(echo {line} | base64 -d)"'
 
     async def exec(self, command, cwd=None, env=None, timeout_sec=None, user=None):
+        """Run the command as a process of its own on the VM, which a lost connection does not stop."""
         if self._vm is None:
             raise RuntimeError("the exe.dev VM is not running")
-        callback = self._output_callback()
-        group_file = f"/tmp/.hb-group-{secrets.token_hex(8)}"
+        name = "hb-" + secrets.token_hex(8)
+        line = self._command_line(name, command, cwd, env, user)
+        sent = False
+
+        async def spawn():
+            nonlocal sent
+            if sent:  # The answer to the last request was lost. Did it start the command?
+                with contextlib.suppress(ProcessLookupError):
+                    return await self._vm.process(name)
+            sent = True
+            return await self._vm.spawn(line, name=name)
+
         try:
-            result = await self._vm.run(
-                self._command_line(command, cwd, env, user, group_file), timeout=timeout_sec, max_output=sys.maxsize,
-                on_stdout_bytes=_stream(callback, "stdout"), on_stderr_bytes=_stream(callback, "stderr"),
-            )
-        except BaseException:  # A timeout, a cancellation or a lost connection: the command may still run.
+            async with asyncio.timeout(timeout_sec):
+                process = await self._retry(spawn)
+                result = await self._retry(lambda: process.wait(max_output=sys.maxsize))
+        except BaseException:  # A timeout, a cancellation or an error: the command may still run.
             try:
-                await asyncio.shield(self._vm.run(["sudo", "-n", "sh", "-c", _KILL, "sh", group_file], timeout=30))
+                async with asyncio.timeout(_KILL_SEC):
+                    await asyncio.shield(self._retry(lambda: self._kill(name)))
             except Exception:
-                self.logger.warning(f"exe.dev: could not stop the command of {group_file}", exc_info=True)
+                self.logger.warning(f"exe.dev: could not stop the process {name}", exc_info=True)
             raise
         return ExecResult(stdout=result.stdout, stderr=result.stderr, return_code=result.exit_code)
+
+    async def _kill(self, name):
+        """Kill the process and its group as root. The SDK does it as the VM's user, who may not kill sudo's processes."""
+        with contextlib.suppress(ProcessLookupError, exedev.ProcessLostError):  # It did not start, or the VM restarted.
+            process = await self._vm.process(name)
+            if await process.poll() is None:
+                await self._vm.run(["sudo", "-n", "sh", "-c", 'kill -KILL "-$1"', "sh", str(process.pid)], timeout=30)
 
     async def _rsync(self, *args, before=""):
         """rsync as root on the VM: Harbor writes to /solution, /tests and /logs."""
         argv = ["rsync", "-avzP", "--timeout=60", "-e", "ssh -oBatchMode=yes", f"--rsync-path={before}sudo -n rsync", *args]
-        code, stderr = await self._run(argv)
-        if code != 0:
-            raise RuntimeError(f"exe.dev: rsync failed for {self._vm.name} (exit {code}): {stderr}")
+        for tries_left in reversed(range(_COPY_TRIES)):
+            code, stderr = await self._run(argv)
+            if code == 0:
+                return
+            if not tries_left or code in (23, 127):  # rsync could not read or write a file, or the VM has no rsync.
+                raise RuntimeError(f"exe.dev: rsync failed for {self._vm.name} (exit {code}): {stderr}")
+            self.logger.warning(f"exe.dev: trying again after: {stderr}")
+            await asyncio.sleep(_RETRY_SEC)
 
     @staticmethod
     async def _run(argv):

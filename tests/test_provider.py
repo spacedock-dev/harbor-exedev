@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import socket
@@ -74,14 +75,14 @@ async def test_exec_arguments(cloud, make_env, tmp_path):
     assert result.stdout == f"{tmp_path}\n"
     await env.exec("true", user="root")
     await env.exec("true", user=1000)
-    assert "sudo -n -H -u root -- env" in cloud.runs[-2]
-    assert "sudo -n -H -u '#1000' -- env" in cloud.runs[-1]
+    sent = [base64.b64decode(line.split("echo ")[1].split(" |")[0]).decode() for line in cloud.runs[-2:]]
+    assert "sudo -n -H -u root -- env" in sent[0] and "sudo -n -H -u '#1000' -- env" in sent[1]
     result = await env.exec("id -u; exit 4", user="root")
     assert (result.stdout, result.return_code) == (f"{os.getuid()}\n", 4)
     await env.stop(True)
 
 
-async def test_exec_passes_the_timeout_to_the_sdk(cloud, make_env):
+async def test_exec_raises_at_the_timeout(cloud, make_env):
     env = make_env()
     await env.start(False)
     with pytest.raises(TimeoutError):
@@ -168,20 +169,6 @@ async def test_a_subclass_can_work_around_the_lifecycle(cloud, make_env, tmp_pat
     (tmp_path / "must-exist").write_text("x")
     await env.stop(True)
     assert cloud.vms == {} and (tmp_path / "kept").read_text() == "x"
-
-
-async def test_exec_streams_output_to_harbor(cloud, make_env):
-    env = make_env()
-    await env.start(False)
-    seen = []
-
-    async def callback(text, stream):
-        seen.append((stream, text))
-
-    with env.scoped_output_callback(callback):
-        await env.exec("printf 'caf\\303'; printf '\\251\\n'")
-    assert "".join(t for s, t in seen if s == "stdout") == "café\n"
-    await env.stop(True)
 
 
 async def test_file_round_trip(cloud, make_env, tmp_path):
