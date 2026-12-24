@@ -162,7 +162,7 @@ async def test_a_subclass_can_work_around_the_lifecycle(cloud, make_env, tmp_pat
     env.__class__ = Collecting
     await env.start(False)
     assert (env.before, env.after) == ("ready", "up\n")
-    with pytest.raises(RuntimeError, match="could not read"):
+    with pytest.raises(RuntimeError, match="rsync failed"):
         await env.stop(True)
     assert len(cloud.vms) == 1  # It raised before super().stop(): the VM stays.
     (tmp_path / "must-exist").write_text("x")
@@ -196,7 +196,7 @@ async def test_file_round_trip(cloud, make_env, tmp_path):
     back = tmp_path / "back" / "file.bin"
     await env.download_file(str(target), back)
     assert back.read_bytes() == source.read_bytes()
-    with pytest.raises(RuntimeError, match="could not read .*No such file"):
+    with pytest.raises(RuntimeError, match="rsync failed.*exit 23.*No such file"):
         await env.download_file(str(tmp_path / "missing"), tmp_path / "missing.out")
     assert not (tmp_path / "missing.out").exists()
     await env.stop(True)
@@ -222,12 +222,15 @@ async def test_directory_round_trip(cloud, make_env, tmp_path):
     (src / "run.sh").chmod(0o755)
     os.link(src / "run.sh", src / "sub" / "hard")
     os.symlink("run.sh", src / "link")
-    await env.upload_dir(src, str(tmp_path / "vm"))
-    assert tree(tmp_path / "vm") == tree(src)
+    src.chmod(0o700)
+    (tmp_path / "vm dir").mkdir(mode=0o755)
+    await env.upload_dir(src, str(tmp_path / "vm dir"))
+    assert (tmp_path / "vm dir").stat().st_mode & 0o777 == 0o755  # The mode of the source directory stays here.
+    assert tree(tmp_path / "vm dir") == tree(src)
     sock = socket.socket(socket.AF_UNIX)
-    sock.bind(str(tmp_path / "vm" / "sock"))
-    os.symlink("/etc/passwd", tmp_path / "vm" / "outside")
-    await env.download_dir(str(tmp_path / "vm"), tmp_path / "back")
+    sock.bind(str(tmp_path / "vm dir" / "sock"))
+    os.symlink("/etc/passwd", tmp_path / "vm dir" / "outside")
+    await env.download_dir(str(tmp_path / "vm dir"), tmp_path / "back")
     # The socket and the link out of the tree are skipped; the rest arrives.
     assert tree(tmp_path / "back") == tree(src)
     await env.stop(True)
@@ -236,7 +239,7 @@ async def test_directory_round_trip(cloud, make_env, tmp_path):
 async def test_failed_download_does_not_stop_deletion(cloud, make_env, tmp_path):
     env = make_env()
     await env.start(False)
-    with pytest.raises(RuntimeError, match="could not pack"):
+    with pytest.raises(RuntimeError, match="rsync failed.*exit 23"):
         await env.download_dir(str(tmp_path / "missing"), tmp_path / "back")
     await env.stop(True)
     assert cloud.vms == {}
@@ -271,21 +274,3 @@ def test_tasks_that_need_network_limits_are_refused(make_env, network):
     with pytest.raises(ValueError, match="not supported by exe-dev"):
         make_env(network_policy=NetworkPolicy(**network), egress="integrations")
     make_env(network_policy=NetworkPolicy(network_mode="public"))
-
-
-async def test_rate_limited_upload_names_the_file(cloud, make_env, tmp_path, monkeypatch):
-    import exedev
-    from conftest import FakeVM
-    env = make_env()
-    await env.start(False)
-    big = tmp_path / "big.bin"
-    big.write_bytes(b"x" * 1000)
-
-    async def limited(self, path, data, *, mode=None):
-        raise exedev.RateLimitError("ssh", 429, "rate limit exceeded")
-
-    monkeypatch.setattr(FakeVM, "write_file", limited)
-    with pytest.raises(RuntimeError, match="big.bin \\(1000 bytes\\).*task image or the source VM") as error:
-        await env.upload_file(big, "/tmp/big.bin")
-    assert isinstance(error.value.__cause__, exedev.RateLimitError)
-    await env.stop(True)

@@ -22,11 +22,20 @@ Trial environment configuration:
 - `kwargs.destination_pool` selects an exe.dev pool. `kwargs.readiness_timeout_sec` (default 180) limits the wait for the new VM.
 - Harbor's CPU, memory and disk requests go to exe.dev. Memory and disk are rounded up to whole GB.
 - `kwargs.egress` is `"integrations"` (no internet) or `"all"`. Without it, a new VM gets exe.dev's default (`all`) and a copy keeps its source's policy. Linux only. No Docker Compose and no host mounts. Tasks that need `no-network` or an allowlist are refused, because the provider cannot enforce them.
-- Uploads go through the exe.dev API in 63 KiB parts, and the API's rate limit stops large files (a 100 MiB file failed). Put large files in the task image or the source VM.
+- Files are copied with `rsync` over SSH, as root on the VM. The VM needs `rsync`. Your SSH configuration needs exe.dev's host key and a key that can reach the new VMs:
+
+  ```
+  Host *.exe.xyz
+    IdentityFile ~/.ssh/id_harbor
+    IdentitiesOnly yes
+    HostKeyAlias exe.dev
+  ```
+
+- The agent can control its VM. Keep `rsync` up to date on the Harbor computer, and do not forward your SSH agent to these VMs. Use a key and a token that can reach only these VMs.
 - If setup fails after the VM is created, the provider deletes the VM and raises the original error. `stop(delete=True)` deletes the VM. The provider deletes only the VM that it created.
 - Commands run in Bash, as the task's user through `sudo` when Harbor gives one. Closing a request does not stop its command on exe.dev. So each command runs in its own session, and when `exec` fails (timeout, cancellation, lost connection) the provider kills that session's process group with one more request, as root, and then raises the original error. After a normal exit nothing is killed, so a command can leave a service running in the background.
 - Limits: a process that starts its own session (for example with `setsid`) escapes that kill. If the Harbor process is killed hard, the command runs on until the VM is deleted.
-- File and directory transfers run as root, as `docker cp` does. Directories go as one tar archive. A download skips sockets, devices and links that point out of the directory.
+- A download skips sockets, devices and links that point out of the directory.
 - The trial directory gets `exe-dev-<vm>-*/creation.json` and `deleted.json`.
 
 Tests use a local stand-in for the SDK:

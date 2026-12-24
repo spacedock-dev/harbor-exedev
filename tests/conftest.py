@@ -22,12 +22,22 @@ while :; do case "$1" in -n|-H) shift;; -u) shift 2;; --) shift; break;; *) brea
 exec "$@"
 """
 
+SSH = """#!/bin/sh
+# For rsync: run the command on this computer. Each line in $SSH_CUTS makes one call fail.
+while case "$1" in -*) true;; *) false;; esac; do shift; done
+if [ -s "$SSH_CUTS" ]; then sed -i 1d "$SSH_CUTS"; echo "test: connection lost" >&2; exit 255; fi
+shift
+exec sh -c "$*"
+"""
+
 
 @pytest.fixture(autouse=True)
-def fake_sudo(tmp_path_factory, monkeypatch):
+def fake_tools(tmp_path_factory, monkeypatch):
     bin_dir = tmp_path_factory.mktemp("bin")
-    (bin_dir / "sudo").write_text(SUDO)
-    (bin_dir / "sudo").chmod(0o755)
+    for name, text in {"sudo": SUDO, "ssh": SSH}.items():
+        (bin_dir / name).write_text(text)
+        (bin_dir / name).chmod(0o755)
+    monkeypatch.setenv("SSH_CUTS", str(bin_dir / "ssh-cuts"))
     monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
 
 
@@ -64,11 +74,6 @@ class FakeVM:
                                  pump(proc.stderr, "stderr", on_stderr_bytes))
             code = await proc.wait()
         return exedev.CommandResult(code, bytes(chunks["stdout"]), bytes(chunks["stderr"]), capture)
-
-    async def write_file(self, path, data, *, mode=None):
-        Path(path).write_bytes(data)
-        if mode is not None:
-            os.chmod(path, mode)
 
     async def copy(self, name, **create):
         self.cloud.calls.append(("cp", self.name, name, create))

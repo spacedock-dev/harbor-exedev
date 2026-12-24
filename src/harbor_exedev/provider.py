@@ -8,14 +8,13 @@ import secrets
 import shlex
 import sys
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal
 
 import exedev
 from harbor.environments.base import BaseEnvironment, ExecResult
 from harbor.environments.capabilities import EnvironmentResourceCapabilities
 from harbor.environments.options import EnvironmentOptions
-from harbor.environments.tar_transfer import extract_dir, pack_dir_to_file, tar_pack_succeeded
 from pydantic import Field
 
 
@@ -160,54 +159,42 @@ class ExeDevEnvironment(BaseEnvironment):
             raise
         return ExecResult(stdout=result.stdout, stderr=result.stderr, return_code=result.exit_code)
 
-    # Transfers run as root, as docker cp does: Harbor writes to /solution, /tests and /logs.
+    async def _rsync(self, *args, before=""):
+        """rsync as root on the VM: Harbor writes to /solution, /tests and /logs."""
+        argv = ["rsync", "-avzP", "--timeout=60", "-e", "ssh -oBatchMode=yes", f"--rsync-path={before}sudo -n rsync", *args]
+        code, stderr = await self._run(argv)
+        if code != 0:
+            raise RuntimeError(f"exe.dev: rsync failed for {self._vm.name} (exit {code}): {stderr}")
+
+    @staticmethod
+    async def _run(argv):
+        process = await asyncio.create_subprocess_exec(
+            *argv, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+        try:
+            _, stderr = await process.communicate()
+        finally:
+            if process.returncode is None:
+                process.terminate()
+        return process.returncode, stderr.decode(errors="replace")[-4000:]
 
     async def upload_file(self, source_path, target_path):
-        staged = f"/tmp/.hb-upload-{secrets.token_hex(8)}"
-        source = Path(source_path)
-        try:
-            await self._vm.write_file(staged, source.read_bytes(), mode=source.stat().st_mode & 0o777)
-        except exedev.RateLimitError as error:
-            raise RuntimeError(f"exe.dev: its rate limit stopped the upload of {source} ({source.stat().st_size} bytes). "
-                               "Put large files in the task image or the source VM.") from error
-        target = shlex.quote(str(target_path))
-        self._check(await self.exec(f'mkdir -p -- "$(dirname -- {target})" && mv -f -- {staged} {target}',
-                                    cwd="/", user="root"), f"write {target_path}")
+        await self._rsync(str(Path(source_path).resolve()), f"{self._vm.ssh_dest}:{target_path}",
+                          before=f"sudo -n mkdir -p -- {shlex.quote(str(PurePosixPath(target_path).parent))} && ")
 
     async def upload_dir(self, source_dir, target_dir):
-        with tempfile.TemporaryDirectory() as temporary:
-            archive = Path(temporary) / "dir.tar.gz"
-            pack_dir_to_file(source_dir, archive, include_root=False)
-            staged = f"/tmp/.hb-upload-{secrets.token_hex(8)}.tar.gz"
-            await self.upload_file(archive, staged)
-        target = shlex.quote(str(target_dir))
-        self._check(await self.exec(f"mkdir -p -- {target} && tar -xzf {staged} -C {target}; c=$?; rm -f {staged}; exit $c",
-                                    cwd="/", user="root"), f"unpack into {target_dir}")
+        # Send what is in the directory, not the directory: its mode and owner must not reach target_dir.
+        entries = [str(path) for path in Path(source_dir).resolve().iterdir()]
+        self._check(await self.exec(f"mkdir -p -- {shlex.quote(str(target_dir))}", cwd="/", user="root"), f"make {target_dir}")
+        if entries:
+            await self._rsync(*entries, f"{self._vm.ssh_dest}:{target_dir}/")
 
     async def download_file(self, source_path, target_path):
-        if self._vm is None:
-            raise RuntimeError("the exe.dev VM is not running")
-        target = Path(target_path)
+        target = Path(target_path).resolve()
         target.parent.mkdir(parents=True, exist_ok=True)
-        stderr = bytearray()
-        with target.open("wb") as f:
-            result = await self._vm.run(["sudo", "-n", "cat", "--", str(source_path)], capture=False,
-                                        on_stdout_bytes=f.write, on_stderr_bytes=stderr.extend)
-        if result.exit_code != 0:
-            target.unlink()
-            raise RuntimeError(f"exe.dev: could not read {source_path} (exit {result.exit_code}): {stderr.decode(errors='replace')}")
+        await self._rsync("--copy-links", f"{self._vm.ssh_dest}:{source_path}", str(target))
 
     async def download_dir(self, source_dir, target_dir):
-        staged = f"/tmp/.hb-download-{secrets.token_hex(8)}.tar.gz"
-        result = await self.exec(f"tar -czf {staged} -C {shlex.quote(str(source_dir))} .", cwd="/", user="root")
-        if not tar_pack_succeeded(result.return_code, stdout=result.stdout, stderr=result.stderr, logger=self.logger):
-            self._check(result, f"pack {source_dir}")
-        try:
-            with tempfile.TemporaryDirectory() as temporary:
-                archive = Path(temporary) / "dir.tar.gz"
-                await self.download_file(staged, archive)
-                with archive.open("rb") as f:
-                    for refused in extract_dir(f, target_dir):
-                        self.logger.warning(f"exe.dev: skipped {refused} in {source_dir}")
-        finally:
-            await self.exec(f"rm -f {staged}", cwd="/", user="root")
+        target = Path(target_dir).resolve()
+        target.mkdir(parents=True, exist_ok=True)
+        # Skip sockets and devices, and links that point out of the directory.
+        await self._rsync("--no-D", "--safe-links", f"{self._vm.ssh_dest}:{source_dir}/", f"{target}/")
